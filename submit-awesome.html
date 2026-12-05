@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>酷狗歌单源 · Awesome-Folia 登记助手</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; line-height: 1.7; color: #1f2328; }
+  h1 { font-size: 20px; } h2 { font-size: 16px; margin-top: 28px; }
+  .step { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 10px; padding: 14px 18px; margin: 14px 0; }
+  button { padding: 8px 16px; border-radius: 8px; border: 1px solid #0969da; background: #0969da; color: #fff; font-size: 14px; cursor: pointer; margin-right: 8px; }
+  .ok { color: #1a7f37; font-weight: 600; }
+  a.big { display: inline-block; padding: 10px 18px; background: #0969da; color: #fff; border-radius: 8px; text-decoration: none; font-size: 15px; }
+  .hint { color: #656d76; font-size: 13px; }
+  textarea { width: 100%; height: 150px; margin-top: 8px; font-family: inherit; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>酷狗歌单源 · Awesome-Folia 登记助手</h1>
+<p>按顺序完成 3 步即可登记。整个表单在 <b>chthollyphile/folium-compound</b> 的 issues 上，标签是 awesome-entry。</p>
+
+<div class="step">
+<h2>第 1 步 · 打开表单（短字段已预填）</h2>
+<p><a class="big" id="openForm" href="#" target="_blank">打开预填好的登记表单</a></p>
+<p class="hint">已预填：标题（[Awesome-Folia] 酷狗歌单源）、登记 id（kugou-playlist-source）、名称、类型（音源模组 source）、链接、许可证 MIT。字段 id 与仓库模板 awesome-entry.yml 逐一核对过。<br>
+若浏览器因 URL 太长打不开，用下面的备用链接（只预填标题，其余手动复制）。</p>
+<p><a id="openFormShort" href="https://github.com/chthollyphile/folium-compound/issues/new?template=awesome-entry.yml&title=%5BAwesome-Folia%5D+%E9%85%B7%E7%8B%97%E6%AD%8C%E5%8D%95%E6%BA%90" target="_blank">备用：打开空白表单（标题已预填）</a></p>
+</div>
+
+<div class="step">
+<h2>第 2 步 · 粘贴「简介 / Description」</h2>
+<p><button id="copyDesc">① 复制简介</button><span id="okDesc" class="ok"></span></p>
+<p class="hint">复制后回到 GitHub 页面，点进「简介 / Description」输入框，Ctrl+V 粘贴。</p>
+<textarea id="descText"></textarea>
+</div>
+
+<div class="step">
+<h2>第 3 步 · 勾选 + 提交</h2>
+<p>① 勾上「确认 / Confirmations」里的 <b>3 个复选框</b>（作者是本人 / 不收集数据不执行远程代码 / 了解不经签名）；<br>
+② 「作者 / Authors」留空即为你的账号；「分类 / Category」可不选；<br>
+③ 检查无误后点 <b>Create / 创建</b>。维护者过后评论 <b>/list &lt;校验码&gt;</b> 即登记完成。</p>
+</div>
+
+<script>
+const ID = 'kugou-playlist-source';
+const NAME = '酷狗歌单源';
+const REPO = 'https://github.com/YaoChenMioYow/folia-mod-kugou-playlist-source';
+const LICENSE = 'MIT';
+
+const DESC = `把**你登录的酷狗音乐账号**的歌单与官方推荐共享给其他 Folia 模组使用的数据桥模组（Folium 2 契约）。
+
+- **登录（引渡，无需扫码）**：从内置酷狗音源的已登录会话经酷狗 login_token 续签链引渡出本模组自己的凭据；模组激活时无凭据会自动引渡，正常情况下零手动操作。凭据经 Electron safeStorage 加密存放本机，登出即清除。
+- **账号歌单**：拉取账号下创建/收藏的歌单及曲目（内存缓存 30 分钟，同端点 800ms 限频，429 冷却 45s）。
+- **官方推荐**：与 Folia「推荐」页同源——每日推荐（约 30 首）+ 推荐页全部 6 张卡片（VIP 专属推荐/私人专属好歌/小众宝藏佳作/喜欢这首歌的TA也喜欢/概念er新推/潮流尝鲜，每张约 30 首）。
+- **磁盘交接**：数据写成 \`mods-data/kugou-playlist-source/files/export.json\`（Folium 的 rpc 模组隔离、跨模组不通，故走与「听歌档案」同款的磁盘只读交接），消费方模组用自己的 Node 文件能力只读该文件；「暴露给其他模组」关闭或登出时立即删除，凭据永不出现在导出里。
+- **消费方**：「AI 推荐音乐」v3.2.0+ 读取 export.json，把酷狗歌单与官方推荐并入 AI 推荐候选池。
+- 前提：在 Folia 内置酷狗音源登录酷狗账号（扫码路径已删除——酷狗对裸 token 有 20017 风控，只有续签链凭据可用）。`;
+
+// 短 URL 预填（title/id/name/kind/link/license 均为短字段）
+const params = new URLSearchParams({
+  title: `[Awesome-Folia] ${NAME}`,
+  'entry-id': ID,
+  name: NAME,
+  kind: '音源模组 / Source mod (source)',
+  url: REPO,
+  license: LICENSE,
+});
+const formUrl = `https://github.com/chthollyphile/folium-compound/issues/new?template=awesome-entry.yml&${params.toString()}`;
+document.getElementById('openForm').href = formUrl;
+
+document.getElementById('descText').value = DESC;
+async function copyText(text, okEl) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta);
+    ta.select(); document.execCommand('copy'); ta.remove();
+  }
+  document.getElementById(okEl).textContent = '✓ 已复制，去 GitHub 页面粘贴';
+}
+document.getElementById('copyDesc').onclick = () => copyText(DESC, 'okDesc');
+</script>
+</body>
+</html>
