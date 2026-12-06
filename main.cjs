@@ -2,18 +2,20 @@
  * 酷狗歌单源（kugou-playlist-source）— main 入口（宿主主进程）
  *
  * 职责：
- *   1. 登录 = 「引渡」：从内置酷狗音源（Folia 自带的酷狗音源模组）的已登录会话
- *      （宿主 config.json 的 KUGOU_API_SESSION_V2）续签出本模组自己的凭据
- *      （login_token，clientver≥11083），连同设备指纹一起经 safeStorage 加密落盘。
- *      此后凭据独立运行，t1 链可自我续签；登出即清除。
- *      注：曾实现过扫码登录，但扫码直发的裸 token 被酷狗歌单网关风控拒绝（20017）
- *      且无法进入续签链（20018），只能靠引渡拿到可用凭据，故扫码已移除。
+ *   1. 登录 = 手机号 + 短信验证码（酷狗 /v7/send_mobile_code 发码、
+ *      /v7/login_by_verifycode 验码）。登录成功响应自带 t1+token，天然在酷狗
+ *      login_token 续签链上；凭据（token/t1/userid/设备指纹）只存本模组自己的
+ *      数据目录（safeStorage 加密），不读取宿主或其他模组的任何数据。
+ *      注：扫码登录已移除（裸 token 被歌单网关风控 20017 且进不了续签链 20018）；
+ *      亦不提供任何读取宿主会话的路径（Awesome-Folia #303 审查要求，凭据必须
+ *      由用户在本模组界面亲自登录获得）。
  *   2. 歌单拉取：登录态下调 cloudlist 的 /v7/get_all_list（歌单列表）与
  *      /v4/get_list_all_file（歌单曲目），内存缓存 30 分钟。
- *   3. 官方推荐：everydayrec.service 的每日推荐与推荐主题歌单（同 30 分钟缓存）。
+ *   3. 官方推荐：每日推荐 + 推荐页全部 6 张卡片（top_card_youth，同 30 分钟缓存）。
  *   4. RPC 通道（给其他模组消费，如 AI 推荐音乐）：
- *      kugou-auth.status / kugou-auth.logout / kugou-playlists.get
- *      / kugou-recommendations.get / kugou-playlists.refresh
+ *      kugou-auth.status / kugou-auth.sms-send / kugou-auth.sms-login
+ *      / kugou-auth.logout / kugou-playlists.get / kugou-playlists.refresh
+ *      / kugou-recommendations.get
  *
  * 请求全部用 Node fetch 直连酷狗接口，签名算法与内置酷狗音源的 KuGouMusicApi
  * （lite 平台）一致：android 签名 MD5(盐+参数+盐)、login_token 的 RSA+AES 参数。
@@ -92,7 +94,7 @@ const signatureAndroid = (params, data) =>
 // ---------------------------------------------------------------- 设备身份
 
 function createDeviceCookies() {
-  // 兜底设备身份：正常路径下引渡会改用内置音源的设备指纹；仅在无内置会话时占位
+  // 设备身份：本模组自己的随机设备（与任何其他会话无关）
   const guid = crypto.randomUUID();
   const mac = Array.from(crypto.randomBytes(6))
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -133,6 +135,7 @@ function activate(api) {
     sessionLoaded: false,
     qr: null,                      // { key, startedAt, timer, regenerateOnce }
     cache: { playlists: null, tracksByPlaylist: null, fetchedAt: 0, promise: null, recommendations: null, recPromise: null },
+    smsSentTo: null,               // 已发验证码的手机号（脱敏）
     endpointLastCall: new Map(),   // 端点 → 上次调用时刻（限频）
     cooldownUntil: 0,              // 429 全局冷却
   };
@@ -158,7 +161,7 @@ function activate(api) {
           state.device = { ...state.device, ...parsed.device };
         } else if (parsed.dfid) {
           // 旧版会话（v1.0.0 初版）只存了 dfid：mid 无法还原，凭据已不可用，要求重登
-          log.warn('[酷狗歌单源] 旧版登录凭据缺少设备指纹，请在本模组面板重新登录（引渡）');
+          log.warn('[酷狗歌单源] 旧版登录凭据缺少设备指纹，请在本模组面板重新登录');
           try { fs.rmSync(sessionPath, { force: true }); } catch { /* 忽略 */ }
           state.session = null;
           return null;
@@ -308,7 +311,7 @@ function activate(api) {
   // ---------- 登录续签（login_token） ----------
   /* 酷狗的稳定会话是「续签链」：login_token 用现有 token+t1 签发新 token+t1，t1 链永续。
    * 扫码（qr）直发的裸 token 不在链上：歌单网关（v7）风控拒绝（20017），也不能续签（20018）——扫码登录已移除。
-   * 因此登录路径 = 从内置酷狗音源的会话（含 t1）引渡续签出本模组自己的凭据（见 adoptFromBuiltin），
+   * 登录路径 = 手机号+验证码（见 loginWithSmsCode），成功响应自带 t1，直接进入续签链；
    * 有 t1 的会话再定期 login_token 续签保持链活跃（clientver 用 RENEW_CLIENTVER）。
    */
   const aesHex = (data, key, iv) => {
@@ -392,72 +395,144 @@ function activate(api) {
     throw err;
   };
 
-  // 从内置酷狗音源的会话引渡（读宿主 config.json 的 KUGOU_API_SESSION_V2，safeStorage 解密）
-  let adoptPromise = null;
-  const adoptFromBuiltin = () => {
-    if (adoptPromise) return adoptPromise;
-    adoptPromise = (async () => {
-      const electron = electronOf();
-      const app = electron?.app;
-      const configPath = path.join(app ? app.getPath('userData') : path.join(process.env.APPDATA || '', 'Folia'), 'config.json');
-      if (!fs.existsSync(configPath)) throw new Error('未找到内置酷狗音源的会话文件');
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      const sealed = config.KUGOU_API_SESSION_V2;
-      if (typeof sealed !== 'string' || !sealed) throw new Error('内置酷狗音源尚未登录（无会话数据）');
-      if (!sealAvailable()) throw new Error('本机 safeStorage 不可用，无法读取内置音源会话');
-      const envelope = JSON.parse(electron.safeStorage.decryptString(Buffer.from(sealed, 'base64')));
-      const cookies = envelope && envelope.cookies;
-      if (!cookies || !cookies.token) throw new Error('内置酷狗音源会话数据无效');
-      // 用内置的 cookie（含 t1）续签出本模组自己的凭据（同一账号，酷狗允许多端在线）
-      const renewed = await loginTokenRenew({
-        token: cookies.token,
-        t1: cookies.t1 || null,
-        userid: cookies.userid,
-        dfid: cookies.dfid,
-        device: {
-          KUGOU_API_GUID: cookies.KUGOU_API_GUID,
-          KUGOU_API_MID: cookies.KUGOU_API_MID,
-          KUGOU_API_DEV: cookies.KUGOU_API_DEV,
-          KUGOU_API_MAC: cookies.KUGOU_API_MAC,
-        },
-      });
-      // 引渡成功：改用内置的设备身份（与签发环境一致），保存为自己的会话
-      state.device = {
-        ...state.device,
-        KUGOU_API_GUID: cookies.KUGOU_API_GUID,
-        KUGOU_API_MID: cookies.KUGOU_API_MID,
-        KUGOU_API_DEV: cookies.KUGOU_API_DEV,
-        KUGOU_API_MAC: cookies.KUGOU_API_MAC,
-        KUGOU_API_WEBGL: cookies.KUGOU_API_WEBGL || state.device.KUGOU_API_WEBGL,
-        dfid: cookies.dfid || state.device.dfid,
-      };
-      const session = {
-        token: renewed.token,
-        userid: String(cookies.userid),
-        nickname: state.session?.nickname || renewed.nickname || null,
-        dfid: state.device.dfid || null,
-        t1: renewed.t1,
-        adoptedFromBuiltin: true,
-        signedInAt: Date.now(),
-      };
-      saveSession(session);
-      log.info('[酷狗歌单源] 已从内置酷狗音源引渡登录凭据（续签链激活）');
-      return session;
-    })()
-      .finally(() => { adoptPromise = null; });
-    return adoptPromise;
+  // ---------- 短信验证码登录 ----------
+  /* 与 KuGouMusicApi 的 /captcha/sent（发码）和 /login/cellphone（验码登录）一致。
+   * 登录成功响应自带 t1+token（secu_params），天然在续签链上——这是凭据来源的唯一途径，
+   * 不读取宿主或其他模组的任何数据（Awesome-Folia #303 审查要求）。 */
+  const SMS_SEND_URL = 'http://login.user.kugou.com/v7/send_mobile_code';
+  const SMS_LOGIN_URL = 'https://loginserviceretry.kugou.com/v7/login_by_verifycode';
+  const SMS_LOGIN_UA = 'Android16-1070-11440-130-0-LOGIN-wifi';
+
+  const normalizeMobile = (mobile) => {
+    const digits = String(mobile || '').replace(/\D/g, '');
+    if (!/^1\d{10}$/.test(digits)) throw new Error('手机号格式不正确（应为 11 位大陆手机号）');
+    return digits;
   };
 
-  // 歌单接口 20017 时的自愈：一次引渡机会 + 一次重试
-  const withAdoptRetry = async (run) => {
+  // 发送验证码（businessid=5 为登录用途）
+  const sendSmsCode = async (mobileRaw) => {
+    const mobile = normalizeMobile(mobileRaw);
+    const device = state.device;
+    const body = JSON.stringify({ businessid: 5, mobile, plat: 3 });
+    const params = {
+      dfid: device.dfid || '-',
+      mid: String(device.KUGOU_API_MID || '-'),
+      uuid: '-',
+      appid: LITE_APPID,
+      clientver: LITE_CLIENTVER,
+      clienttime: Math.floor(Date.now() / 1000),
+    };
+    params.signature = signatureAndroid(params, body);
+    const qs = Object.entries(params)
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join('&');
+    const response = await fetchWithTimeout(`${SMS_SEND_URL}?${qs}`, {
+      method: 'POST',
+      headers: { ...baseHeaders(device), 'User-Agent': SMS_LOGIN_UA },
+      body,
+    });
+    const result = await response.json().catch(() => null);
+    if (result && Number(result.status) === 1) return { ok: true };
+    const err = new Error(`验证码发送失败：${(result && (result.error || result.msg)) || ('error_code=' + (result && result.error_code))}`);
+    err.upErrorCode = result && result.error_code;
+    throw err;
+  };
+
+  // 验证码登录：成功响应自带 t1+token（secu_params），存入自己的会话
+  const loginWithSmsCode = async (mobileRaw, codeRaw) => {
+    const mobile = normalizeMobile(mobileRaw);
+    const code = String(codeRaw || '').replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(code)) throw new Error('验证码格式不正确');
+    const device = state.device;
+    const dateNow = Date.now();
+    const clienttime = Math.floor(dateNow / 1000);
+    // params 加密：tempKey 随机 16 位小写，key=md5(tempKey)[0:32]，iv=后16（与 KuGouMusicApi 一致）
+    const tempKey = crypto.randomBytes(8).toString('hex');
+    const encKeyFull = md5(tempKey).substring(0, 32);
+    const encIv = encKeyFull.substring(encKeyFull.length - 16);
+    const encryptedParams = aesHex(JSON.stringify({ mobile, code }), encKeyFull, encIv);
+    const dataMap = {
+      plat: 1,
+      support_multi: 1,
+      t1: aesHex(`|${dateNow}`, LT_T1_KEY, LT_T1_IV),
+      t2: aesHex(`${device.KUGOU_API_GUID || ''}|0f607264fc6318a92b9e13c65db7cd3c|${device.KUGOU_API_MAC || ''}|${device.KUGOU_API_DEV || ''}|${dateNow}`, LT_T2_KEY, LT_T2_IV),
+      clienttime_ms: dateNow,
+      mobile: `${mobile.substring(0, 2)}*****${mobile.substring(10, 11)}`,
+      key: md5(`${LITE_APPID}${SALT_ANDROID_LITE}${LITE_CLIENTVER}${dateNow}`),
+      pk: crypto
+        .publicEncrypt(
+          { key: RSA_LITE_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_PADDING },
+          Buffer.from(JSON.stringify({ clienttime_ms: dateNow, key: tempKey }), 'utf8'),
+        )
+        .toString('hex')
+        .toUpperCase(),
+      params: encryptedParams,
+      dfid: device.dfid || crypto.randomUUID().replace(/-/g, '').substring(0, 24).toUpperCase(),
+      dev: device.KUGOU_API_DEV,
+      gitversion: '5f0b7c4',
+    };
+    const body = JSON.stringify(dataMap);
+    const params = {
+      dfid: dataMap.dfid,
+      mid: String(device.KUGOU_API_MID || '-'),
+      uuid: '-',
+      appid: LITE_APPID,
+      clientver: RENEW_CLIENTVER,
+      clienttime,
+    };
+    params.signature = signatureAndroid(params, body);
+    const qs = Object.entries(params)
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join('&');
+    const response = await fetchWithTimeout(`${SMS_LOGIN_URL}?${qs}`, {
+      method: 'POST',
+      headers: { ...baseHeaders(device), 'User-Agent': SMS_LOGIN_UA, 'support-calm': '1' },
+      body,
+    });
+    const result = await response.json().catch(() => null);
+    if (!result) throw new Error('登录响应无法解析');
+    if (Number(result.status) !== 1 || !result.data) {
+      const err = new Error(`登录失败：${result.error || result.msg || ('error_code=' + result.error_code)}`);
+      err.upErrorCode = result.error_code;
+      throw err;
+    }
+    // secu_params（AES，key=tempKey 的 md5）里带 token；t1 在 data 顶层
+    let token = result.data.token || null;
+    if (!token && result.data.secu_params) {
+      try {
+        const decipher = crypto.createDecipheriv('aes-256-cbc', Buffer.from(encKeyFull, 'utf8'), Buffer.from(encIv, 'utf8'));
+        const plain = Buffer.concat([decipher.update(Buffer.from(result.data.secu_params, 'hex')), decipher.final()]).toString('utf8');
+        const parsed = JSON.parse(plain);
+        token = parsed.token || token;
+      } catch { /* secu_params 解析失败忽略 */ }
+    }
+    if (!token) throw new Error('登录成功但未返回 token，请重试');
+    const session = {
+      token: String(token),
+      userid: String(result.data.userid || ''),
+      nickname: result.data.nickname || result.data.username || null,
+      t1: result.data.t1 || null,
+      vipType: result.data.vip_type != null ? String(result.data.vip_type) : null,
+      dfid: dataMap.dfid,
+      signedInAt: Date.now(),
+    };
+    if (!session.userid) throw new Error('登录成功但未返回 userid，请重试');
+    saveSession(session);
+    invalidateCache();
+    refreshCache().catch((error) => log.warn('[酷狗歌单源] 登录后预热歌单失败', String(error && error.message || error)));
+    writeExport();
+    log.info(`[酷狗歌单源] 验证码登录成功（用户 ${session.nickname || session.userid}）`);
+    return session;
+  };
+
+  // 歌单接口 20017（会话被风控）时的提示
+  const withSessionRetry = async (run) => {
     try {
       return await run();
     } catch (error) {
       const message = String((error && error.message) || error);
       if (!/20017/.test(message)) throw error;
-      log.warn('[酷狗歌单源] 歌单接口 20017（裸 token 被风控拒绝），尝试从内置音源引渡凭据…');
-      await adoptFromBuiltin();
-      return run();
+      throw new Error('酷狗歌单网关拒绝了当前会话（20017），请在本模组面板重新登录');
     }
   };
 
@@ -551,7 +626,7 @@ function activate(api) {
     const userid = session.userid;
     const token = session.token;
     const dataMap = { userid, token, total_ver: 979, type: 2, page, pagesize: PLAYLIST_PAGESIZE };
-    return withAdoptRetry(() => paced('user_playlist', () => gatewayRequest('user_playlist', {
+    return withSessionRetry(() => paced('user_playlist', () => gatewayRequest('user_playlist', {
       url: '/v7/get_all_list',
       method: 'POST',
       data: dataMap,
@@ -575,7 +650,7 @@ function activate(api) {
       token: session.token,
       page,
     };
-    return withAdoptRetry(() => paced('playlist_track_all', () => gatewayRequest('playlist_track_all', {
+    return withSessionRetry(() => paced('playlist_track_all', () => gatewayRequest('playlist_track_all', {
       url: '/v4/get_list_all_file',
       method: 'POST',
       data: dataMap,
@@ -700,7 +775,7 @@ function activate(api) {
   const fetchEverydayRecommend = async () => {
     const session = state.session;
     const data = { platform: 'android', userid: session.userid };
-    return withAdoptRetry(() => paced('everyday_recommend', () => gatewayRequest('everyday_recommend', {
+    return withSessionRetry(() => paced('everyday_recommend', () => gatewayRequest('everyday_recommend', {
       url: '/everyday_song_recommend',
       method: 'POST',
       data,
@@ -713,7 +788,7 @@ function activate(api) {
   const fetchRecommendationCard = async (cardId) => {
     const session = state.session;
     const data = { tagid: '', u_info: '', source_mixsong: '' };
-    return withAdoptRetry(() => paced('top_card_youth', () => gatewayRequest('top_card_youth', {
+    return withSessionRetry(() => paced('top_card_youth', () => gatewayRequest('top_card_youth', {
       url: '/youth/v1/song/single_card_recommend',
       method: 'POST',
       data,
@@ -888,7 +963,7 @@ function activate(api) {
   const requireSession = () => {
     loadSession();
     if (!state.session) {
-      const err = new Error('未登录酷狗账号：需要在 Folia 内置酷狗音源登录一次，然后在本模组面板点「登录」引渡凭据');
+      const err = new Error('未登录酷狗账号：请在本模组面板用手机号+验证码登录');
       err.code = 'not-signed-in';
       throw err;
     }
@@ -902,20 +977,33 @@ function activate(api) {
       nickname: session?.nickname || null,
       userid: session?.userid || null,
       signedInAt: session?.signedInAt || null,
-      adopted: Boolean(session?.adoptedFromBuiltin),
+      smsSentTo: state.smsSentTo || null, // 已发验证码的手机号（脱敏），供 UI 展示
       cacheAgeMinutes: state.cache.fetchedAt ? cacheAgeMinutes() : null,
     };
   });
 
-  // 登录（引渡）：从内置酷狗音源会话续签出本模组自己的凭据
-  api.rpc.handle('kugou-auth.login', async () => {
+  // 发送短信验证码
+  api.rpc.handle('kugou-auth.sms-send', async (payload) => {
     try {
-      const session = await adoptFromBuiltin();
-      invalidateCache();
-      refreshCache().catch((error) => log.warn('[酷狗歌单源] 登录后预热歌单失败', String(error && error.message || error)));
+      const options = payload && typeof payload === 'object' ? payload : {};
+      const digits = String(options.mobile || '').replace(/[^0-9]/g, '');
+      await sendSmsCode(options.mobile);
+      state.smsSentTo = digits ? `${digits.substring(0, 2)}*****${digits.substring(10, 11)}` : '';
+      return { ok: true, sentTo: state.smsSentTo };
+    } catch (error) {
+      return errorPayload(describeHttpError(error), 'sms-send-failed');
+    }
+  });
+
+  // 验证码登录（成功即写入会话并预热数据）
+  api.rpc.handle('kugou-auth.sms-login', async (payload) => {
+    try {
+      const options = payload && typeof payload === 'object' ? payload : {};
+      const session = await loginWithSmsCode(options.mobile, options.code);
+      state.smsSentTo = null;
       return { ok: true, nickname: session.nickname, userid: session.userid };
     } catch (error) {
-      return errorPayload(describeHttpError(error), 'login-failed');
+      return errorPayload(describeHttpError(error), 'sms-login-failed');
     }
   });
 
@@ -1061,18 +1149,9 @@ function activate(api) {
   };
   void setupRefreshTimer();
 
-  // 启动时恢复登录态；无凭据时自动尝试引渡（内置音源已登录的话一次都不用手动点）
+  // 启动时恢复登录态（凭据只来自用户在本模组的验证码登录）
   loadSession();
-  if (!state.session) {
-    void adoptFromBuiltin()
-      .then((session) => {
-        log.info(`[酷狗歌单源] 启动引渡成功（用户 ${session.nickname || session.userid}），开始预热歌单与官方推荐`);
-        return Promise.allSettled([refreshCache(), refreshRecommendations()]);
-      })
-      .catch(() => {
-        // 内置音源未登录或无会话：保持未登录状态，面板会提示
-      });
-  } else {
+  if (state.session) {
     // 已有登录态（从加密存储恢复）：预热官方推荐（歌单由 TTL 定时器负责）
     void refreshRecommendations().catch(() => { /* 推荐失败不打扰 */ });
   }

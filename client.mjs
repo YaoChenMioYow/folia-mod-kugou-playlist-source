@@ -2,7 +2,7 @@
  * 酷狗歌单源（kugou-playlist-source）— client 入口（渲染进程）
  *
  * 只做 UI 与 rpc 转发：
- *   - playerPanelTabs 面板：登录状态、登录（引渡内置音源凭据）、登出、
+ *   - playerPanelTabs 面板：登录状态、短信验证码登录（手机号+验证码）、登出、
  *     歌单概览、手动刷新。
  *   - settingsSections 设置：自动刷新间隔、是否把歌单暴露给其他模组。
  *
@@ -79,18 +79,49 @@ export default function activate(folium) {
     return result;
   };
 
-  const doLogin = async () => {
+  // 短信登录：输入手机号 → 发码 → 输入验证码 → 登录
+  const smsInput = { mobile: '', code: '' }; // 输入框的临时值（面板重建时保留）
+
+  const sendSms = async () => {
+    const digits = smsInput.mobile.replace(/[^0-9]/g, '');
+    if (!/^1\d{10}$/.test(digits)) {
+      toast(tr('请输入 11 位手机号', 'Enter an 11-digit phone number'), 'error');
+      return;
+    }
+    view.busy = 'sms-send';
+    view.message = null;
+    repaint();
+    const result = await rpcCall('kugou-auth.sms-send', { mobile: digits });
+    view.busy = null;
+    if (result?.error) {
+      view.message = messageTextOf(result, tr('验证码发送失败', 'Failed to send code'));
+      toast(view.message, 'error');
+    } else {
+      view.message = tr(`验证码已发送至 ${result.sentTo || digits}`, `Code sent to ${result.sentTo || digits}`);
+      toast(tr('验证码已发送', 'Code sent'), 'success');
+    }
+    repaint();
+  };
+
+  const confirmSms = async () => {
+    const code = smsInput.code.replace(/[^0-9]/g, '');
+    if (!code) {
+      toast(tr('请输入验证码', 'Enter the code'), 'error');
+      return;
+    }
     view.busy = 'login';
     view.message = null;
     repaint();
-    const result = await rpcCall('kugou-auth.login');
+    const result = await rpcCall('kugou-auth.sms-login', { mobile: smsInput.mobile.replace(/[^0-9]/g, ''), code });
     view.busy = null;
     if (result?.error) {
       view.message = messageTextOf(result, tr('登录失败', 'Sign-in failed'));
       toast(view.message, 'error');
     } else {
       view.message = null;
-      toast(tr('登录成功（凭据已引渡）', 'Signed in (credentials adopted)'), 'success');
+      smsInput.mobile = '';
+      smsInput.code = '';
+      toast(tr('登录成功', 'Signed in'), 'success');
       void refreshAuth().then(() => refreshPlaylists());
     }
     repaint();
@@ -116,7 +147,7 @@ export default function activate(folium) {
     repaint();
   };
 
-  // 面板打开期间轮询登录状态（引渡是 main 侧异步完成，这里只取结果）
+  // 面板打开期间轮询登录状态
   const startStatusPolling = () => {
     return setInterval(() => {
       if (disposed) return;
@@ -126,7 +157,7 @@ export default function activate(folium) {
         const before = view.auth?.signedIn;
         view.auth = status;
         if (!before && status.signedIn) {
-          // 登录成功（含启动自动引渡完成）：拉歌单
+          // 登录成功：拉歌单
           view.message = null;
           void refreshPlaylists();
         }
@@ -188,17 +219,54 @@ export default function activate(folium) {
         root.appendChild(el('div', 'font-size:12px;opacity:0.75;word-break:break-all;', view.message));
       }
 
-      // ── 操作按钮
-      const btnRow = el('div', 'display:flex;gap:8px;flex-wrap:wrap;');
+      // ── 短信登录表单（未登录时）
       if (!view.auth?.signedIn) {
+        const form = el('div', 'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid var(--folium-secondary,#a1a1aa);border-radius:12px;');
+        const inputCss = 'all:unset;background:var(--folium-surface,rgba(255,255,255,0.08));padding:7px 12px;border-radius:8px;font-size:13px;color:var(--folium-primary,#fafafa);';
+
+        const mobileRow = el('div', 'display:flex;gap:8px;');
+        const mobileInput = el('input', inputCss + 'flex:1;');
+        mobileInput.type = 'text';
+        mobileInput.placeholder = tr('手机号（11 位）', 'Phone number (11 digits)');
+        mobileInput.value = smsInput.mobile;
+        mobileInput.addEventListener('input', () => { smsInput.mobile = mobileInput.value; });
+        mobileRow.appendChild(mobileInput);
+        const sendBtn = button(
+          view.busy === 'sms-send' ? tr('发送中…', 'Sending…') : tr('发送验证码', 'Send code'),
+          'border:1px solid var(--folium-accent,#8b5cf6);color:var(--folium-primary,#fafafa);white-space:nowrap;',
+          () => { void sendSms(); },
+        );
+        sendBtn.style.opacity = view.busy === 'sms-send' ? '0.5' : '1';
+        mobileRow.appendChild(sendBtn);
+        form.appendChild(mobileRow);
+
+        const codeRow = el('div', 'display:flex;gap:8px;');
+        const codeInput = el('input', inputCss + 'flex:1;');
+        codeInput.type = 'text';
+        codeInput.placeholder = tr('短信验证码', 'SMS code');
+        codeInput.value = smsInput.code;
+        codeInput.addEventListener('input', () => { smsInput.code = codeInput.value; });
+        codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); void confirmSms(); } });
+        codeRow.appendChild(codeInput);
         const loginBtn = button(
-          view.busy === 'login' ? tr('引渡登录中…', 'Adopting…') : tr('登录（引渡内置音源凭据）', 'Sign in (adopt built-in source)'),
-          'border:1px solid var(--folium-accent,#8b5cf6);color:var(--folium-primary,#fafafa);',
-          () => { void doLogin(); },
+          view.busy === 'login' ? tr('登录中…', 'Signing in…') : tr('登录', 'Sign in'),
+          'border:1px solid var(--folium-success,#22c55e);color:var(--folium-primary,#fafafa);white-space:nowrap;',
+          () => { void confirmSms(); },
         );
         loginBtn.style.opacity = view.busy === 'login' ? '0.5' : '1';
-        btnRow.appendChild(loginBtn);
-      } else {
+        codeRow.appendChild(loginBtn);
+        form.appendChild(codeRow);
+
+        form.appendChild(el('div', 'font-size:11px;opacity:0.6;', tr(
+          '凭据只存本模组自己的加密数据目录，不读取宿主或其他模组的任何数据。',
+          'Credentials are sealed in this mod’s own storage; nothing of the host or other mods is read.',
+        )));
+        root.appendChild(form);
+      }
+
+      // ── 操作按钮
+      const btnRow = el('div', 'display:flex;gap:8px;flex-wrap:wrap;');
+      if (view.auth?.signedIn) {
         const refreshBtn = button(
           view.busy === 'refresh' ? tr('刷新中…', 'Refreshing…') : tr('刷新歌单', 'Refresh'),
           'border:1px solid var(--folium-accent,#8b5cf6);color:var(--folium-primary,#fafafa);',
@@ -296,7 +364,7 @@ export default function activate(folium) {
   folium.registries.settingsSections.register({
     id: 'kugou-playlist-source',
     label: { 'zh-CN': '酷狗歌单源', en: 'KuGou playlist source' },
-    description: { 'zh-CN': '从内置酷狗音源引渡登录凭据，把你的账号歌单与官方推荐通过磁盘交接文件（export.json）共享给其他模组（如 AI 推荐音乐）作为推荐依据。凭据在本机加密存放，可随时登出。', en: 'Adopts credentials from the built-in KuGou source and shares your playlists & official recommendations with other mods (e.g. AI music recommendations) via a disk handoff file (export.json). Credentials are sealed on this machine.' },
+    description: { 'zh-CN': '用手机号验证码登录酷狗，把你的账号歌单与官方推荐通过磁盘交接文件（export.json）共享给其他模组（如 AI 推荐音乐）作为推荐依据。凭据只存本模组自己的加密目录，可随时登出。', en: 'Sign in with an SMS code and share your KuGou playlists & official recommendations with other mods (e.g. AI music recommendations) via a disk handoff file (export.json). Credentials are sealed in this mod’s own storage.' },
     settings: [
       {
         key: 'autoRefreshMinutes',
